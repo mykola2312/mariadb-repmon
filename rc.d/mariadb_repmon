@@ -1,0 +1,38 @@
+#!/bin/sh
+
+# PROVIDE: mariadb_repmon
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="mariadb_repmon"
+rcvar="${name}_enable"
+
+load_rc_config "${name}"
+
+: ${mariadb_repmon_enable:="NO"}
+: ${mariadb_repmon_user:="root"}
+: ${mariadb_repmon_bin:="/usr/local/sbin/mariadb-repmon"}
+: ${mariadb_repmon_env_file:="/usr/local/etc/mariadb-repmon.env"}
+: ${mariadb_repmon_logfile:="/var/log/mariadb-repmon.log"}
+
+load_env()
+{
+	if [ ! -r "${mariadb_repmon_env_file}" ]; then
+		echo "ERROR: env file not readable: ${mariadb_repmon_env_file}" >&2
+		return 1
+	fi
+
+	set -a
+	. "${mariadb_repmon_env_file}"
+	set +a
+}
+
+pidfile="/var/run/${name}.pid"
+command="/usr/sbin/daemon"
+required_files="${mariadb_repmon_bin} ${mariadb_repmon_env_file}"
+start_precmd="load_env"
+command_args="-r -f -P ${pidfile} -u ${mariadb_repmon_user} -o ${mariadb_repmon_logfile} -t ${name} ${mariadb_repmon_bin}"
+
+run_rc_command "$1"
