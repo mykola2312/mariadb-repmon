@@ -32,6 +32,7 @@ Optional environment variables:
 
 ```sh
 POLL_INTERVAL_SECONDS='10'
+UNREACHABLE_ALERT_GRACE_PERIOD_SECONDS='0'
 ALLOW_REPOSITION='false'
 ALLOW_FULL_REBUILD='false'
 FULL_REBUILD_TIMEOUT_MINUTES='120'
@@ -42,6 +43,8 @@ TELEGRAM_CHAT_ID=''
 ```
 
 If `TELEGRAM_BOT_TOKEN` or `TELEGRAM_CHAT_ID` is missing, the daemon still runs and only logs locally.
+
+`UNREACHABLE_ALERT_GRACE_PERIOD_SECONDS` delays the Telegram "cannot read slave status" alert until the slave has been unreachable for that long continuously. If the slave recovers before the grace period expires, no unreachable/reachable-again Telegram pair is sent. `0` keeps the original immediate-alert behavior.
 
 For automatic logical rebuild, the monitor looks for these client pairs on the master host:
 
@@ -73,6 +76,7 @@ MASTER_DSN='root:MASTER_PASSWORD@tcp(127.0.0.1:3306)/?timeout=5s&readTimeout=5s&
 SLAVE_DSN='root:SLAVE_PASSWORD@tcp(10.128.0.7:3306)/?timeout=5s&readTimeout=5s&writeTimeout=5s'
 
 POLL_INTERVAL_SECONDS='10'
+UNREACHABLE_ALERT_GRACE_PERIOD_SECONDS='300'
 ALLOW_REPOSITION='false'
 ALLOW_FULL_REBUILD='false'
 FULL_REBUILD_TIMEOUT_MINUTES='120'
@@ -114,6 +118,7 @@ tail -f /var/log/mariadb-repmon.log
 ## Notes
 
 - The env file contains DB passwords and Telegram credentials. Keep it at `0600`.
+- For noisy short slave-network blips, set `UNREACHABLE_ALERT_GRACE_PERIOD_SECONDS` to something like `300` so only sustained outages generate Telegram messages.
 - Forced reposition can hide data loss. Leave `ALLOW_REPOSITION=false` unless that tradeoff is explicitly acceptable.
 - Automatic logical rebuild is even more destructive than reposition. Leave `ALLOW_FULL_REBUILD=false` unless replacing replica data from a fresh master dump is explicitly acceptable.
 - The logical rebuild path always excludes `mysql`, `information_schema`, `performance_schema`, and `sys` so the monitor does not overwrite replica-local accounts and server metadata.

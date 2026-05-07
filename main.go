@@ -54,6 +54,7 @@ type config struct {
 	MasterDSN                   string
 	SlaveDSN                    string
 	PollInterval                time.Duration
+	UnreachableAlertGracePeriod time.Duration
 	AllowReposition             bool
 	AllowFullRebuild            bool
 	FullRebuildTimeout          time.Duration
@@ -119,6 +120,8 @@ type monitor struct {
 	masterDB                 *sql.DB
 	slaveDB                  *sql.DB
 	notifier                 *notifier
+	unreachableSince         time.Time
+	unreachableAlertSent     bool
 	lastConservativeRecovery string
 	lastFullRebuildSignature string
 }
@@ -151,8 +154,8 @@ func main() {
 		notifier: n,
 	}
 
-	log.Printf("starting mariadb-repmon: poll_interval=%s allow_reposition=%t allow_full_rebuild=%t telegram_enabled=%t",
-		cfg.PollInterval, cfg.AllowReposition, cfg.AllowFullRebuild, n.enabled)
+	log.Printf("starting mariadb-repmon: poll_interval=%s unreachable_alert_grace_period=%s allow_reposition=%t allow_full_rebuild=%t telegram_enabled=%t",
+		cfg.PollInterval, cfg.UnreachableAlertGracePeriod, cfg.AllowReposition, cfg.AllowFullRebuild, n.enabled)
 	if cfg.AllowReposition {
 		log.Printf("warning: forced replication reposition is enabled; this can hide data loss")
 	}
@@ -210,6 +213,17 @@ func loadConfig() (config, error) {
 			return config{}, fmt.Errorf("invalid POLL_INTERVAL_SECONDS: %q", pollRaw)
 		}
 		cfg.PollInterval = time.Duration(seconds) * time.Second
+	}
+
+	unreachableGraceRaw := strings.TrimSpace(os.Getenv("UNREACHABLE_ALERT_GRACE_PERIOD_SECONDS"))
+	if unreachableGraceRaw == "" {
+		cfg.UnreachableAlertGracePeriod = 0
+	} else {
+		seconds, err := strconv.Atoi(unreachableGraceRaw)
+		if err != nil || seconds < 0 {
+			return config{}, fmt.Errorf("invalid UNREACHABLE_ALERT_GRACE_PERIOD_SECONDS: %q", unreachableGraceRaw)
+		}
+		cfg.UnreachableAlertGracePeriod = time.Duration(seconds) * time.Second
 	}
 
 	allowRaw := strings.TrimSpace(os.Getenv("ALLOW_REPOSITION"))
@@ -286,13 +300,28 @@ func (m *monitor) runOnce(ctx context.Context, prev incident, havePrev bool) inc
 	case incidentUnreachable:
 		m.lastConservativeRecovery = ""
 		m.lastFullRebuildSignature = ""
+		if m.unreachableSince.IsZero() {
+			m.unreachableSince = time.Now()
+		}
+
 		log.Printf("cannot read slave status: %v", current.Err)
-		if !havePrev || prev.Kind != incidentUnreachable {
+		if m.shouldNotifyUnreachable() {
 			m.notify(ctx, fmt.Sprintf("MariaDB replication monitor cannot read slave status.\nError: %v", current.Err))
+			m.unreachableAlertSent = true
+		} else if !m.unreachableAlertSent {
+			remaining := m.cfg.UnreachableAlertGracePeriod - time.Since(m.unreachableSince)
+			if remaining < 0 {
+				remaining = 0
+			}
+			if m.cfg.UnreachableAlertGracePeriod > 0 {
+				log.Printf("unreachable alert suppressed during grace period, remaining=%s", remaining.Round(time.Second))
+			}
 		}
 		return current
 
 	case incidentHealthy:
+		wasUnreachableAlerted := m.unreachableAlertSent
+		m.resetUnreachableTracking()
 		m.lastConservativeRecovery = ""
 		m.lastFullRebuildSignature = ""
 		if havePrev {
@@ -302,12 +331,16 @@ func (m *monitor) runOnce(ctx context.Context, prev incident, havePrev bool) inc
 				m.notify(ctx, fmt.Sprintf("MariaDB replication recovered.\n%s", current.Summary))
 			case incidentUnreachable:
 				log.Printf("slave DB reachable again and replication is healthy")
-				m.notify(ctx, fmt.Sprintf("MariaDB slave DB reachable again.\nReplication is healthy.\n%s", current.Summary))
+				if wasUnreachableAlerted {
+					m.notify(ctx, fmt.Sprintf("MariaDB slave DB reachable again.\nReplication is healthy.\n%s", current.Summary))
+				}
 			}
 		}
 		return current
 
 	case incidentBroken:
+		wasUnreachableAlerted := m.unreachableAlertSent
+		m.resetUnreachableTracking()
 		if !havePrev {
 			log.Printf("replication broken:\n%s", current.Summary)
 			m.notify(ctx, fmt.Sprintf("MariaDB replication broken.\n%s", current.Summary))
@@ -325,7 +358,9 @@ func (m *monitor) runOnce(ctx context.Context, prev incident, havePrev bool) inc
 				}
 			case incidentUnreachable:
 				log.Printf("slave DB reachable again, but replication is broken:\n%s", current.Summary)
-				m.notify(ctx, fmt.Sprintf("MariaDB slave DB reachable again, but replication is broken.\n%s", current.Summary))
+				if wasUnreachableAlerted {
+					m.notify(ctx, fmt.Sprintf("MariaDB slave DB reachable again, but replication is broken.\n%s", current.Summary))
+				}
 			}
 		}
 
@@ -792,6 +827,24 @@ func (m *monitor) notify(ctx context.Context, text string) {
 	if err := m.notifier.send(ctx, text); err != nil {
 		log.Printf("telegram notification failed: %v", err)
 	}
+}
+
+func (m *monitor) shouldNotifyUnreachable() bool {
+	if m.unreachableAlertSent {
+		return false
+	}
+	if m.cfg.UnreachableAlertGracePeriod <= 0 {
+		return true
+	}
+	if m.unreachableSince.IsZero() {
+		return false
+	}
+	return time.Since(m.unreachableSince) >= m.cfg.UnreachableAlertGracePeriod
+}
+
+func (m *monitor) resetUnreachableTracking() {
+	m.unreachableSince = time.Time{}
+	m.unreachableAlertSent = false
 }
 
 func (n *notifier) send(ctx context.Context, text string) error {
