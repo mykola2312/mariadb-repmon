@@ -24,6 +24,7 @@ import (
 	"time"
 
 	mysql "github.com/go-sql-driver/mysql"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 const (
@@ -51,6 +52,7 @@ var (
 )
 
 type config struct {
+	MariaDBEnabled              bool
 	MasterDSN                   string
 	SlaveDSN                    string
 	PollInterval                time.Duration
@@ -61,6 +63,13 @@ type config struct {
 	FullRebuildDumpCommand      string
 	FullRebuildImportCommand    string
 	FullRebuildIncludeSystemDBs bool
+	PostgresEnabled             bool
+	PostgresPrimaryDSN          string
+	PostgresStandbyDSN          string
+	PostgresRecoveryCommand     string
+	PostgresAllowFullRebuild    bool
+	PostgresFullRebuildTimeout  time.Duration
+	PostgresFullRebuildCommand  string
 	TelegramToken               string
 	TelegramChatID              string
 }
@@ -120,10 +129,16 @@ type monitor struct {
 	masterDB                 *sql.DB
 	slaveDB                  *sql.DB
 	notifier                 *notifier
+	prev                     incident
+	havePrev                 bool
 	unreachableSince         time.Time
 	unreachableAlertSent     bool
 	lastConservativeRecovery string
 	lastFullRebuildSignature string
+}
+
+type tickMonitor interface {
+	tick(context.Context)
 }
 
 func main() {
@@ -134,48 +149,77 @@ func main() {
 		log.Fatal(err)
 	}
 
-	masterDB, err := openDB(cfg.MasterDSN)
-	if err != nil {
-		log.Fatalf("open master DB handle: %v", err)
-	}
-	defer masterDB.Close()
-
-	slaveDB, err := openDB(cfg.SlaveDSN)
-	if err != nil {
-		log.Fatalf("open slave DB handle: %v", err)
-	}
-	defer slaveDB.Close()
-
 	n := newNotifier(cfg.TelegramToken, cfg.TelegramChatID)
-	m := &monitor{
-		cfg:      cfg,
-		masterDB: masterDB,
-		slaveDB:  slaveDB,
-		notifier: n,
+
+	var monitors []tickMonitor
+
+	if cfg.MariaDBEnabled {
+		masterDB, err := openMySQLDB(cfg.MasterDSN)
+		if err != nil {
+			log.Fatalf("open MariaDB master DB handle: %v", err)
+		}
+		defer masterDB.Close()
+
+		slaveDB, err := openMySQLDB(cfg.SlaveDSN)
+		if err != nil {
+			log.Fatalf("open MariaDB slave DB handle: %v", err)
+		}
+		defer slaveDB.Close()
+
+		monitors = append(monitors, &monitor{
+			cfg:      cfg,
+			masterDB: masterDB,
+			slaveDB:  slaveDB,
+			notifier: n,
+		})
 	}
 
-	log.Printf("starting mariadb-repmon: poll_interval=%s unreachable_alert_grace_period=%s allow_reposition=%t allow_full_rebuild=%t telegram_enabled=%t",
-		cfg.PollInterval, cfg.UnreachableAlertGracePeriod, cfg.AllowReposition, cfg.AllowFullRebuild, n.enabled)
-	if cfg.AllowReposition {
-		log.Printf("warning: forced replication reposition is enabled; this can hide data loss")
+	if cfg.PostgresEnabled {
+		primaryDB, err := openPostgresDB(cfg.PostgresPrimaryDSN)
+		if err != nil {
+			log.Fatalf("open PostgreSQL primary DB handle: %v", err)
+		}
+		defer primaryDB.Close()
+
+		standbyDB, err := openPostgresDB(cfg.PostgresStandbyDSN)
+		if err != nil {
+			log.Fatalf("open PostgreSQL standby DB handle: %v", err)
+		}
+		defer standbyDB.Close()
+
+		monitors = append(monitors, &postgresMonitor{
+			cfg:       cfg,
+			primaryDB: primaryDB,
+			standbyDB: standbyDB,
+			notifier:  n,
+		})
 	}
-	if cfg.AllowFullRebuild {
-		log.Printf("warning: automatic logical replica rebuild is enabled; this is destructive and replaces replica data from a fresh master dump")
+
+	log.Printf("starting mariadb-repmon: poll_interval=%s unreachable_alert_grace_period=%s mariadb_enabled=%t postgres_enabled=%t telegram_enabled=%t",
+		cfg.PollInterval, cfg.UnreachableAlertGracePeriod, cfg.MariaDBEnabled, cfg.PostgresEnabled, n.enabled)
+	if cfg.MariaDBEnabled && cfg.AllowReposition {
+		log.Printf("warning: MariaDB forced replication reposition is enabled; this can hide data loss")
 	}
-	if cfg.FullRebuildIncludeSystemDBs {
+	if cfg.MariaDBEnabled && cfg.AllowFullRebuild {
+		log.Printf("warning: MariaDB automatic logical replica rebuild is enabled; this is destructive and replaces replica data from a fresh master dump")
+	}
+	if cfg.MariaDBEnabled && cfg.FullRebuildIncludeSystemDBs {
 		log.Printf("warning: FULL_REBUILD_INCLUDE_SYSTEM_DATABASES=true is ignored; automatic rebuild always excludes mysql, information_schema, performance_schema, and sys")
+	}
+	if cfg.PostgresEnabled && strings.TrimSpace(cfg.PostgresRecoveryCommand) != "" {
+		log.Printf("warning: PostgreSQL standby recovery command hook is enabled; repmon may restart or otherwise control the standby service")
+	}
+	if cfg.PostgresEnabled && cfg.PostgresAllowFullRebuild {
+		log.Printf("warning: PostgreSQL automatic standby rebuild is enabled; this is destructive and expected to recreate the standby with pg_basebackup or an equivalent command")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	var prev incident
-	var havePrev bool
-
 	for {
-		next := m.runOnce(ctx, prev, havePrev)
-		prev = next
-		havePrev = true
+		for _, current := range monitors {
+			current.tick(ctx)
+		}
 
 		select {
 		case <-ctx.Done():
@@ -188,20 +232,40 @@ func main() {
 
 func loadConfig() (config, error) {
 	cfg := config{
-		MasterDSN:                strings.TrimSpace(os.Getenv("MASTER_DSN")),
-		SlaveDSN:                 strings.TrimSpace(os.Getenv("SLAVE_DSN")),
-		FullRebuildTimeout:       defaultRebuildTimeout,
-		FullRebuildDumpCommand:   strings.TrimSpace(os.Getenv("FULL_REBUILD_DUMP_COMMAND")),
-		FullRebuildImportCommand: strings.TrimSpace(os.Getenv("FULL_REBUILD_IMPORT_COMMAND")),
-		TelegramToken:            strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
-		TelegramChatID:           strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")),
+		MasterDSN:                  strings.TrimSpace(os.Getenv("MASTER_DSN")),
+		SlaveDSN:                   strings.TrimSpace(os.Getenv("SLAVE_DSN")),
+		FullRebuildTimeout:         defaultRebuildTimeout,
+		FullRebuildDumpCommand:     strings.TrimSpace(os.Getenv("FULL_REBUILD_DUMP_COMMAND")),
+		FullRebuildImportCommand:   strings.TrimSpace(os.Getenv("FULL_REBUILD_IMPORT_COMMAND")),
+		PostgresPrimaryDSN:         strings.TrimSpace(firstNonEmptyEnv("POSTGRES_PRIMARY_DSN", "POSTGRES_MASTER_DSN")),
+		PostgresStandbyDSN:         strings.TrimSpace(firstNonEmptyEnv("POSTGRES_STANDBY_DSN", "POSTGRES_SLAVE_DSN")),
+		PostgresRecoveryCommand:    strings.TrimSpace(os.Getenv("POSTGRES_RECOVERY_COMMAND")),
+		PostgresFullRebuildTimeout: defaultRebuildTimeout,
+		PostgresFullRebuildCommand: strings.TrimSpace(os.Getenv("POSTGRES_FULL_REBUILD_COMMAND")),
+		TelegramToken:              strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
+		TelegramChatID:             strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")),
 	}
 
-	if cfg.MasterDSN == "" {
-		return config{}, errors.New("MASTER_DSN missing")
+	if cfg.MasterDSN != "" || cfg.SlaveDSN != "" {
+		if cfg.MasterDSN == "" {
+			return config{}, errors.New("MASTER_DSN missing")
+		}
+		if cfg.SlaveDSN == "" {
+			return config{}, errors.New("SLAVE_DSN missing")
+		}
+		cfg.MariaDBEnabled = true
 	}
-	if cfg.SlaveDSN == "" {
-		return config{}, errors.New("SLAVE_DSN missing")
+	if cfg.PostgresPrimaryDSN != "" || cfg.PostgresStandbyDSN != "" {
+		if cfg.PostgresPrimaryDSN == "" {
+			return config{}, errors.New("POSTGRES_PRIMARY_DSN missing")
+		}
+		if cfg.PostgresStandbyDSN == "" {
+			return config{}, errors.New("POSTGRES_STANDBY_DSN missing")
+		}
+		cfg.PostgresEnabled = true
+	}
+	if !cfg.MariaDBEnabled && !cfg.PostgresEnabled {
+		return config{}, errors.New("no replication engines configured; set MASTER_DSN/SLAVE_DSN and/or POSTGRES_PRIMARY_DSN/POSTGRES_STANDBY_DSN")
 	}
 
 	pollRaw := strings.TrimSpace(os.Getenv("POLL_INTERVAL_SECONDS"))
@@ -226,60 +290,111 @@ func loadConfig() (config, error) {
 		cfg.UnreachableAlertGracePeriod = time.Duration(seconds) * time.Second
 	}
 
-	allowRaw := strings.TrimSpace(os.Getenv("ALLOW_REPOSITION"))
-	if allowRaw == "" {
-		cfg.AllowReposition = false
-	} else {
-		allow, err := strconv.ParseBool(allowRaw)
-		if err != nil {
-			return config{}, fmt.Errorf("invalid ALLOW_REPOSITION: %q", allowRaw)
+	if cfg.MariaDBEnabled {
+		allowRaw := strings.TrimSpace(os.Getenv("ALLOW_REPOSITION"))
+		if allowRaw == "" {
+			cfg.AllowReposition = false
+		} else {
+			allow, err := strconv.ParseBool(allowRaw)
+			if err != nil {
+				return config{}, fmt.Errorf("invalid ALLOW_REPOSITION: %q", allowRaw)
+			}
+			cfg.AllowReposition = allow
 		}
-		cfg.AllowReposition = allow
+
+		allowRebuildRaw := strings.TrimSpace(os.Getenv("ALLOW_FULL_REBUILD"))
+		if allowRebuildRaw == "" {
+			cfg.AllowFullRebuild = false
+		} else {
+			allow, err := strconv.ParseBool(allowRebuildRaw)
+			if err != nil {
+				return config{}, fmt.Errorf("invalid ALLOW_FULL_REBUILD: %q", allowRebuildRaw)
+			}
+			cfg.AllowFullRebuild = allow
+		}
+
+		rebuildTimeoutRaw := strings.TrimSpace(os.Getenv("FULL_REBUILD_TIMEOUT_MINUTES"))
+		if rebuildTimeoutRaw != "" {
+			minutes, err := strconv.Atoi(rebuildTimeoutRaw)
+			if err != nil || minutes <= 0 {
+				return config{}, fmt.Errorf("invalid FULL_REBUILD_TIMEOUT_MINUTES: %q", rebuildTimeoutRaw)
+			}
+			cfg.FullRebuildTimeout = time.Duration(minutes) * time.Minute
+		}
+
+		includeSystemRaw := strings.TrimSpace(os.Getenv("FULL_REBUILD_INCLUDE_SYSTEM_DATABASES"))
+		if includeSystemRaw == "" {
+			cfg.FullRebuildIncludeSystemDBs = false
+		} else {
+			includeSystem, err := strconv.ParseBool(includeSystemRaw)
+			if err != nil {
+				return config{}, fmt.Errorf("invalid FULL_REBUILD_INCLUDE_SYSTEM_DATABASES: %q", includeSystemRaw)
+			}
+			cfg.FullRebuildIncludeSystemDBs = includeSystem
+		}
 	}
 
-	allowRebuildRaw := strings.TrimSpace(os.Getenv("ALLOW_FULL_REBUILD"))
-	if allowRebuildRaw == "" {
-		cfg.AllowFullRebuild = false
-	} else {
-		allow, err := strconv.ParseBool(allowRebuildRaw)
-		if err != nil {
-			return config{}, fmt.Errorf("invalid ALLOW_FULL_REBUILD: %q", allowRebuildRaw)
+	if cfg.PostgresEnabled {
+		postgresAllowRebuildRaw := strings.TrimSpace(os.Getenv("POSTGRES_ALLOW_FULL_REBUILD"))
+		if postgresAllowRebuildRaw == "" {
+			cfg.PostgresAllowFullRebuild = false
+		} else {
+			allow, err := strconv.ParseBool(postgresAllowRebuildRaw)
+			if err != nil {
+				return config{}, fmt.Errorf("invalid POSTGRES_ALLOW_FULL_REBUILD: %q", postgresAllowRebuildRaw)
+			}
+			cfg.PostgresAllowFullRebuild = allow
 		}
-		cfg.AllowFullRebuild = allow
-	}
 
-	rebuildTimeoutRaw := strings.TrimSpace(os.Getenv("FULL_REBUILD_TIMEOUT_MINUTES"))
-	if rebuildTimeoutRaw != "" {
-		minutes, err := strconv.Atoi(rebuildTimeoutRaw)
-		if err != nil || minutes <= 0 {
-			return config{}, fmt.Errorf("invalid FULL_REBUILD_TIMEOUT_MINUTES: %q", rebuildTimeoutRaw)
+		postgresRebuildTimeoutRaw := strings.TrimSpace(os.Getenv("POSTGRES_FULL_REBUILD_TIMEOUT_MINUTES"))
+		if postgresRebuildTimeoutRaw != "" {
+			minutes, err := strconv.Atoi(postgresRebuildTimeoutRaw)
+			if err != nil || minutes <= 0 {
+				return config{}, fmt.Errorf("invalid POSTGRES_FULL_REBUILD_TIMEOUT_MINUTES: %q", postgresRebuildTimeoutRaw)
+			}
+			cfg.PostgresFullRebuildTimeout = time.Duration(minutes) * time.Minute
 		}
-		cfg.FullRebuildTimeout = time.Duration(minutes) * time.Minute
-	}
 
-	includeSystemRaw := strings.TrimSpace(os.Getenv("FULL_REBUILD_INCLUDE_SYSTEM_DATABASES"))
-	if includeSystemRaw == "" {
-		cfg.FullRebuildIncludeSystemDBs = false
-	} else {
-		includeSystem, err := strconv.ParseBool(includeSystemRaw)
-		if err != nil {
-			return config{}, fmt.Errorf("invalid FULL_REBUILD_INCLUDE_SYSTEM_DATABASES: %q", includeSystemRaw)
+		if cfg.PostgresAllowFullRebuild && cfg.PostgresFullRebuildCommand == "" {
+			return config{}, errors.New("POSTGRES_ALLOW_FULL_REBUILD=true but POSTGRES_FULL_REBUILD_COMMAND is missing")
 		}
-		cfg.FullRebuildIncludeSystemDBs = includeSystem
 	}
 
 	return cfg, nil
 }
 
-func openDB(dsn string) (*sql.DB, error) {
+func firstNonEmptyEnv(keys ...string) string {
+	for _, key := range keys {
+		value := strings.TrimSpace(os.Getenv(key))
+		if value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func openMySQLDB(dsn string) (*sql.DB, error) {
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return nil, err
 	}
+	tuneDBHandle(db)
+	return db, nil
+}
+
+func openPostgresDB(dsn string) (*sql.DB, error) {
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return nil, err
+	}
+	tuneDBHandle(db)
+	return db, nil
+}
+
+func tuneDBHandle(db *sql.DB) {
 	db.SetConnMaxLifetime(5 * time.Minute)
 	db.SetMaxIdleConns(2)
 	db.SetMaxOpenConns(4)
-	return db, nil
 }
 
 func newNotifier(token, chatID string) *notifier {
@@ -291,6 +406,12 @@ func newNotifier(token, chatID string) *notifier {
 			Timeout: telegramTimeout,
 		},
 	}
+}
+
+func (m *monitor) tick(ctx context.Context) {
+	next := m.runOnce(ctx, m.prev, m.havePrev)
+	m.prev = next
+	m.havePrev = true
 }
 
 func (m *monitor) runOnce(ctx context.Context, prev incident, havePrev bool) incident {
